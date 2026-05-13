@@ -23,15 +23,15 @@ function rtkExtensionDisabled(): boolean {
 	return process.env.PI_RTK_DISABLED === "1" || process.env.RTK_DISABLED === "1";
 }
 
-function outputFilteringDisabled(): boolean {
+export function outputFilteringDisabled(): boolean {
 	return process.env.PI_RTK_OUTPUT_FILTER === "0" || process.env.PI_RTK_OUTPUT_FILTER === "false" || process.env.PI_RTK_OUTPUT_FILTER === "off";
 }
 
-function outputFilterMode(): string {
+export function outputFilterMode(): string {
 	return process.env.PI_RTK_OUTPUT_FILTER?.trim() || "auto";
 }
 
-function outputFilterMinChars(): number {
+export function outputFilterMinChars(): number {
 	const configured = Number(process.env.PI_RTK_OUTPUT_FILTER_MIN_CHARS);
 	return Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_OUTPUT_FILTER_MIN_CHARS;
 }
@@ -69,16 +69,16 @@ async function rewriteCommand(pi: ExtensionAPI, command: string, signal?: AbortS
 	return rewritten;
 }
 
-function isProbablySuccessfulTestOutput(output: string): boolean {
+export function isProbablySuccessfulTestOutput(output: string): boolean {
 	return (
 		/Test Files\s+\d+\s+passed/.test(output) ||
 		/Test Suites:\s+\d+\s+passed/.test(output) ||
 		/Tests:\s+\d+\s+passed/.test(output) ||
 		/\bPASS\b/.test(output)
-	) && !/\b(FAIL|failed|Command exited with code [1-9])\b/.test(output);
+	) && !/(\bFAIL\b|Command exited with code [1-9]|Test Files\s+\d+\s+failed|Tests\s+\d+\s+failed|Test Suites:\s+\d+\s+failed)/.test(output);
 }
 
-function stripStructuredTestNoise(output: string): string {
+export function stripStructuredTestNoise(output: string): string {
 	if (!isProbablySuccessfulTestOutput(output)) return output;
 
 	const lines = output.split("\n");
@@ -105,12 +105,12 @@ function stripStructuredTestNoise(output: string): string {
 	return `[rtk] stripped ${removed} structured request log lines from successful test output\n${kept.join("\n")}`;
 }
 
-function selectPipeFilter(command: string, output: string): string | undefined {
+export function selectPipeFilter(command: string, output: string): string | undefined {
 	const mode = outputFilterMode();
 	if (mode !== "auto") return mode;
 
 	if (/\b(vitest|vitest\s+run)\b/.test(command)) return "vitest";
-	if (/Test Files\s+\d+\s+(passed|failed)/.test(output) && !/\b(Jest|Test Suites:)\b/.test(output)) return "vitest";
+	if (/Test Files\s+\d+\s+(passed|failed)/.test(output) && !/(Jest|Test Suites:)/.test(output)) return "vitest";
 	if (/\b(tsc|tsc\s+--noEmit|typecheck)\b/.test(command)) return "tsc";
 	if (/\b(ruff\s+check)\b/.test(command)) return "ruff-check";
 	if (/\b(prettier)\b/.test(command)) return "prettier";
@@ -122,7 +122,7 @@ function selectPipeFilter(command: string, output: string): string | undefined {
 	return undefined;
 }
 
-function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
+export function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
 	if (rtkExtensionDisabled() || outputFilteringDisabled()) return false;
 	if (command.startsWith("rtk ")) return false;
 	if (isError && process.env.PI_RTK_OUTPUT_FILTER_ERRORS !== "1") return false;
@@ -178,7 +178,7 @@ async function bashOutputForFiltering(currentOutput: string, fullOutputPath?: st
 	return fullOutput ?? currentOutput;
 }
 
-function filteredOutput(original: string, stripped: string, piped?: string, filter?: string): string {
+export function filteredOutput(original: string, stripped: string, piped?: string, filter?: string): string {
 	if (piped && piped.trim() && piped.trim() !== original.trim() && piped.length < stripped.length) {
 		return `[rtk] compacted bash output with rtk pipe --filter ${filter}\n${piped.trimEnd()}`;
 	}

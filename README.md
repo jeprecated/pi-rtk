@@ -110,6 +110,7 @@ If `rtk rewrite` fails with any other exit code, returns no output, or returns t
 ```sh
 npm install
 npm run typecheck
+npm test
 pi -e ./
 ```
 
