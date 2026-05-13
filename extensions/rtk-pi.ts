@@ -1,15 +1,39 @@
-import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { isBashToolResult, isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const STATUS_KEY = "rtk";
 const REWRITE_EXIT_CODES = new Set([0, 3]);
+const DEFAULT_OUTPUT_FILTER_MIN_CHARS = 12_000;
+const MAX_FILTER_INPUT_CHARS = 1_000_000;
+const MAX_FILTER_OUTPUT_CHARS = 200_000;
 
 type RtkStatus = {
 	available: boolean;
 	version?: string;
 };
 
+type RtkPipeResult = {
+	stdout: string;
+	stderr: string;
+	code: number | null;
+};
+
 function rtkExtensionDisabled(): boolean {
 	return process.env.PI_RTK_DISABLED === "1" || process.env.RTK_DISABLED === "1";
+}
+
+function outputFilteringDisabled(): boolean {
+	return process.env.PI_RTK_OUTPUT_FILTER === "0" || process.env.PI_RTK_OUTPUT_FILTER === "false" || process.env.PI_RTK_OUTPUT_FILTER === "off";
+}
+
+function outputFilterMode(): string {
+	return process.env.PI_RTK_OUTPUT_FILTER?.trim() || "auto";
+}
+
+function outputFilterMinChars(): number {
+	const configured = Number(process.env.PI_RTK_OUTPUT_FILTER_MIN_CHARS);
+	return Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_OUTPUT_FILTER_MIN_CHARS;
 }
 
 function cleanRewrite(stdout: string): string {
@@ -45,6 +69,122 @@ async function rewriteCommand(pi: ExtensionAPI, command: string, signal?: AbortS
 	return rewritten;
 }
 
+function isProbablySuccessfulTestOutput(output: string): boolean {
+	return (
+		/Test Files\s+\d+\s+passed/.test(output) ||
+		/Test Suites:\s+\d+\s+passed/.test(output) ||
+		/Tests:\s+\d+\s+passed/.test(output) ||
+		/\bPASS\b/.test(output)
+	) && !/\b(FAIL|failed|Command exited with code [1-9])\b/.test(output);
+}
+
+function stripStructuredTestNoise(output: string): string {
+	if (!isProbablySuccessfulTestOutput(output)) return output;
+
+	const lines = output.split("\n");
+	let removed = 0;
+	const kept = lines.filter((line) => {
+		const jsonStart = line.indexOf("{");
+		if (jsonStart === -1 || !line.includes('"level"')) return true;
+
+		const jsonText = line.slice(jsonStart).trim();
+		try {
+			const parsed = JSON.parse(jsonText) as { msg?: unknown; req?: unknown; res?: unknown; err?: unknown };
+			const msg = typeof parsed.msg === "string" ? parsed.msg : "";
+			if (msg === "incoming request" || msg === "request completed" || msg === "request failed") {
+				removed += 1;
+				return false;
+			}
+		} catch {
+			// Ignore non-JSON lines.
+		}
+		return true;
+	});
+
+	if (removed === 0) return output;
+	return `[rtk] stripped ${removed} structured request log lines from successful test output\n${kept.join("\n")}`;
+}
+
+function selectPipeFilter(command: string, output: string): string | undefined {
+	const mode = outputFilterMode();
+	if (mode !== "auto") return mode;
+
+	if (/\b(vitest|vitest\s+run)\b/.test(command)) return "vitest";
+	if (/Test Files\s+\d+\s+(passed|failed)/.test(output) && !/\b(Jest|Test Suites:)\b/.test(output)) return "vitest";
+	if (/\b(tsc|tsc\s+--noEmit|typecheck)\b/.test(command)) return "tsc";
+	if (/\b(ruff\s+check)\b/.test(command)) return "ruff-check";
+	if (/\b(prettier)\b/.test(command)) return "prettier";
+	if (/\b(mypy)\b/.test(command)) return "mypy";
+	if (/\b(pytest)\b/.test(command)) return "pytest";
+	if (/\b(cargo\s+test)\b/.test(command)) return "cargo-test";
+	if (/\b(go\s+test)\b/.test(command)) return "go-test";
+
+	return undefined;
+}
+
+function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
+	if (rtkExtensionDisabled() || outputFilteringDisabled()) return false;
+	if (command.startsWith("rtk ")) return false;
+	if (isError && process.env.PI_RTK_OUTPUT_FILTER_ERRORS !== "1") return false;
+	return output.length >= outputFilterMinChars();
+}
+
+async function runRtkPipe(input: string, filter: string, signal?: AbortSignal): Promise<RtkPipeResult> {
+	return new Promise((resolve, reject) => {
+		const child = spawn("rtk", ["pipe", "--filter", filter], { stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+
+		const timeout = setTimeout(() => {
+			child.kill("SIGTERM");
+		}, 5000);
+
+		const abort = () => {
+			child.kill("SIGTERM");
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			if (stdout.length < MAX_FILTER_OUTPUT_CHARS) stdout += chunk;
+		});
+		child.stderr.on("data", (chunk: string) => {
+			if (stderr.length < MAX_FILTER_OUTPUT_CHARS) stderr += chunk;
+		});
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timeout);
+			signal?.removeEventListener("abort", abort);
+			reject(error);
+		});
+		child.on("close", (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timeout);
+			signal?.removeEventListener("abort", abort);
+			resolve({ stdout, stderr, code });
+		});
+
+		child.stdin.end(input.slice(0, MAX_FILTER_INPUT_CHARS));
+	});
+}
+
+async function bashOutputForFiltering(currentOutput: string, fullOutputPath?: string): Promise<string> {
+	if (!fullOutputPath) return currentOutput;
+	const fullOutput = await readFile(fullOutputPath, "utf8").catch(() => undefined);
+	return fullOutput ?? currentOutput;
+}
+
+function filteredOutput(original: string, stripped: string, piped?: string, filter?: string): string {
+	if (piped && piped.trim() && piped.trim() !== original.trim() && piped.length < stripped.length) {
+		return `[rtk] compacted bash output with rtk pipe --filter ${filter}\n${piped.trimEnd()}`;
+	}
+	return stripped;
+}
+
 export default function rtkPiExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		await updateStatus(pi, ctx);
@@ -59,6 +199,30 @@ export default function rtkPiExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("tool_result", async (event, ctx) => {
+		if (!isBashToolResult(event)) return;
+
+		const content = event.content[0];
+		if (content?.type !== "text") return;
+
+		const command = typeof event.input.command === "string" ? event.input.command : "";
+		if (!shouldFilterBashOutput(command, content.text, event.isError)) return;
+
+		const original = await bashOutputForFiltering(content.text, event.details?.fullOutputPath);
+		const stripped = stripStructuredTestNoise(original);
+		const filter = selectPipeFilter(command, stripped);
+		const piped = filter ? await runRtkPipe(stripped, filter, ctx.signal).catch(() => undefined) : undefined;
+		const nextText = filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
+
+		if (nextText.trim() === content.text.trim()) return;
+
+		return {
+			content: [{ type: "text" as const, text: nextText }],
+			details: event.details,
+			isError: event.isError,
+		};
+	});
+
 	pi.registerCommand("rtk-status", {
 		description: "Show whether Pi can find RTK and sample bash rewrites",
 		handler: async (_args, ctx) => {
@@ -69,7 +233,7 @@ export default function rtkPiExtension(pi: ExtensionAPI) {
 			}
 
 			const sample = await rewriteCommand(pi, "ls -la", ctx.signal).catch(() => undefined);
-			ctx.ui.notify(`${status.version ?? "rtk"}; sample rewrite: ${sample ?? "no rewrite"}`, "info");
+			ctx.ui.notify(`${status.version ?? "rtk"}; output filter: ${outputFilterMode()}; sample rewrite: ${sample ?? "no rewrite"}`, "info");
 		},
 	});
 }

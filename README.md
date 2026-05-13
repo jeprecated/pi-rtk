@@ -9,6 +9,7 @@ When `rtk` is available in Pi's `PATH`, the extension:
 - intercepts Pi `bash` tool calls
 - runs `rtk rewrite <command>`
 - replaces the bash command with RTK's rewritten command when RTK returns a changed command
+- compacts large successful bash outputs after execution with RTK filters when possible
 
 ## Requirements
 
@@ -64,6 +65,36 @@ Disable the extension with either environment variable:
 PI_RTK_DISABLED=1 pi
 RTK_DISABLED=1 pi
 ```
+
+Disable only output filtering:
+
+```sh
+PI_RTK_OUTPUT_FILTER=off pi
+```
+
+## Output filtering
+
+Large successful `bash` results are compacted before they reach the model context.
+
+By default the extension filters outputs of at least 12,000 characters. It strips common structured request logs from successful test output, then uses `rtk pipe --filter <filter>` when it can infer a filter such as `vitest`, `tsc`, `pytest`, `cargo-test`, or `go-test`.
+
+Configuration:
+
+```sh
+# Disable output post-processing
+PI_RTK_OUTPUT_FILTER=off pi
+
+# Force a specific RTK pipe filter instead of auto detection
+PI_RTK_OUTPUT_FILTER=vitest pi
+
+# Change the minimum output size before filtering
+PI_RTK_OUTPUT_FILTER_MIN_CHARS=4000 pi
+
+# Also filter failed bash commands. Disabled by default to preserve failure detail.
+PI_RTK_OUTPUT_FILTER_ERRORS=1 pi
+```
+
+If Pi truncated the bash result but saved a full-output log path, the extension filters the full log when available.
 
 ## RTK rewrite behavior
 
