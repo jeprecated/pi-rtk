@@ -26,7 +26,7 @@ rtk --version
 From git:
 
 ```sh
-pi install git:github.com:ohare93/pi-rtk
+pi install git:github.com:jeprecated/pi-rtk
 ```
 
 For local development:

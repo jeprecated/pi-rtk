@@ -7,12 +7,12 @@
   "author": "Jordan Munch O'Hare",
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/ohare93/pi-rtk.git"
+    "url": "git+ssh://git@github.com/jeprecated/pi-rtk.git"
   },
   "bugs": {
-    "url": "https://github.com/ohare93/pi-rtk/issues"
+    "url": "https://github.com/jeprecated/pi-rtk/issues"
   },
-  "homepage": "https://github.com/ohare93/pi-rtk#readme",
+  "homepage": "https://github.com/jeprecated/pi-rtk#readme",
   "keywords": [
     "pi-package",
     "pi",
