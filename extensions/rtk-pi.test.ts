@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
+	compactBunTestOutput,
 	filteredOutput,
 	isProbablySuccessfulTestOutput,
 	outputFilterMode,
@@ -50,6 +51,74 @@ describe("structured test log stripping", () => {
 	});
 });
 
+describe("Bun test output compaction", () => {
+	it("keeps failed test details while dropping passing sections", () => {
+		const output = [
+			"$ bun run test",
+			"bun test v1.3.13 (bf2e2cec)",
+			"",
+			"src/core/agent.test.ts:",
+			"(pass) agent context > returns null when no sidecar path is provided",
+			"(pass) agent context > loads annotations",
+			"",
+			"src/core/jj.test.ts:",
+			"(pass) jj command helpers > reports a friendly error outside a jj repository",
+			"166 |         runJjText({",
+			"171 |       ).toThrow(`expected message`);",
+			"              ^",
+			"error: expect(received).toThrow(expected)",
+			"",
+			"Received function did not throw",
+			"(fail) jj command helpers > reports a friendly error for ambiguous change id prefixes [124.00ms]",
+			"",
+			"src/ui/AppHost.reload.test.tsx:",
+			"An update to AppHost inside a test was not wrapped in act(...).",
+			"(pass) reload stale highlight cache > r key picks up new file content [885.01ms]",
+			"",
+			"13 tests failed:",
+			"(fail) jj command helpers > reports a friendly error for ambiguous change id prefixes [124.00ms]",
+			"",
+			" 797 pass",
+			" 13 fail",
+			"Ran 810 tests across 84 files. [146.73s]",
+			"error: script \"test\" exited with code 1",
+		].join("\n");
+
+		const compacted = compactBunTestOutput("bun run test", output);
+
+		assert.ok(compacted);
+		assert.match(compacted, /compacted Bun test output/);
+		assert.match(compacted, /src\/core\/jj\.test\.ts:/);
+		assert.match(compacted, /Received function did not throw/);
+		assert.match(compacted, /13 tests failed:/);
+		assert.doesNotMatch(compacted, /src\/core\/agent\.test\.ts:/);
+		assert.doesNotMatch(compacted, /An update to AppHost/);
+		assert.doesNotMatch(compacted, /^\(pass\)/m);
+		assert.ok(compacted.length < output.length);
+	});
+
+	it("summarizes successful Bun runs without individual passing tests", () => {
+		const output = [
+			"bun test v1.3.13 (bf2e2cec)",
+			"",
+			"src/core/agent.test.ts:",
+			"(pass) agent context > returns null when no sidecar path is provided",
+			"(pass) agent context > loads annotations",
+			"",
+			" 2 pass",
+			" 0 fail",
+			"Ran 2 tests across 1 file. [10.00ms]",
+		].join("\n");
+
+		const compacted = compactBunTestOutput("bun test ./src", output);
+
+		assert.ok(compacted);
+		assert.match(compacted, / 2 pass/);
+		assert.match(compacted, /Ran 2 tests across 1 file/);
+		assert.doesNotMatch(compacted, /^\(pass\)/m);
+	});
+});
+
 describe("RTK pipe filter selection", () => {
 	it("detects command-specific filters", () => {
 		assert.equal(selectPipeFilter("corepack pnpm exec vitest run", ""), "vitest");
@@ -79,6 +148,11 @@ describe("output filtering guard", () => {
 		assert.equal(shouldFilterBashOutput("pnpm test", "x".repeat(20_000), true), false);
 		process.env.PI_RTK_OUTPUT_FILTER_ERRORS = "1";
 		assert.equal(shouldFilterBashOutput("pnpm test", "x".repeat(20_000), true), true);
+	});
+
+	it("filters failed Bun test output because compaction is failure-aware", () => {
+		const output = `bun test v1.3.13\n${"x".repeat(20_000)}`;
+		assert.equal(shouldFilterBashOutput("bun run test", output, true), true);
 	});
 
 	it("honors disable and threshold environment variables", () => {

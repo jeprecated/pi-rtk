@@ -122,10 +122,85 @@ export function selectPipeFilter(command: string, output: string): string | unde
 	return undefined;
 }
 
+export function isBunTestOutput(command: string, output: string): boolean {
+	return /\bbun\s+(?:run\s+)?test\b/.test(command) || /\bbun test v\d+\.\d+\.\d+\b/.test(output);
+}
+
+function isBunTestFileHeader(line: string): boolean {
+	return /^[^\s].*\.(?:test|spec)\.[^:\s]+:\s*$/.test(line);
+}
+
+function isBunSummaryStart(line: string): boolean {
+	return /^\d+\s+tests?\s+failed:/.test(line) || /^\s*\d+\s+(?:pass|fail|error)s?\b/.test(line) || /^Ran \d+ tests?\b/.test(line);
+}
+
+function compactBunTestBlock(lines: string[]): { lines: string[]; omittedPasses: number } | undefined {
+	const hasFailure = lines.some((line) => /^\(fail\)\s+/.test(line) || line === "# Unhandled error between tests");
+	const omittedPasses = lines.filter((line) => /^\(pass\)\s+/.test(line)).length;
+	if (!hasFailure) return { lines: [], omittedPasses };
+
+	return {
+		lines: lines.filter((line) => !/^\(pass\)\s+/.test(line)),
+		omittedPasses,
+	};
+}
+
+export function compactBunTestOutput(command: string, output: string): string | undefined {
+	if (!isBunTestOutput(command, output)) return undefined;
+
+	const lines = output.split("\n");
+	const preamble: string[] = [];
+	const keptBlocks: string[][] = [];
+	let tail: string[] = [];
+	let currentBlock: string[] | undefined;
+	let omittedPasses = 0;
+	let omittedFiles = 0;
+
+	const finishBlock = () => {
+		if (!currentBlock) return;
+		const compacted = compactBunTestBlock(currentBlock);
+		if (compacted) {
+			omittedPasses += compacted.omittedPasses;
+			if (compacted.lines.length === 0) omittedFiles += 1;
+			else keptBlocks.push(compacted.lines);
+		}
+		currentBlock = undefined;
+	};
+
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index];
+
+		if (isBunSummaryStart(line)) {
+			finishBlock();
+			tail = lines.slice(index);
+			break;
+		}
+
+		if (isBunTestFileHeader(line)) {
+			finishBlock();
+			currentBlock = [line];
+			continue;
+		}
+
+		if (currentBlock) currentBlock.push(line);
+		else preamble.push(line);
+	}
+	finishBlock();
+
+	if (omittedPasses === 0 && omittedFiles === 0) return undefined;
+
+	const summary = `[rtk] compacted Bun test output; omitted ${omittedPasses} passing test lines and ${omittedFiles} passing file sections`;
+	const compacted = [summary, ...preamble, ...keptBlocks.flatMap((block) => ["", ...block]), ...(tail.length > 0 ? ["", ...tail] : [])]
+		.join("\n")
+		.trimEnd();
+
+	return compacted.length < output.length ? compacted : undefined;
+}
+
 export function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
 	if (rtkExtensionDisabled() || outputFilteringDisabled()) return false;
 	if (command.startsWith("rtk ")) return false;
-	if (isError && process.env.PI_RTK_OUTPUT_FILTER_ERRORS !== "1") return false;
+	if (isError && process.env.PI_RTK_OUTPUT_FILTER_ERRORS !== "1" && !isBunTestOutput(command, output)) return false;
 	return output.length >= outputFilterMinChars();
 }
 
@@ -209,10 +284,11 @@ export default function rtkPiExtension(pi: ExtensionAPI) {
 		if (!shouldFilterBashOutput(command, content.text, event.isError)) return;
 
 		const original = await bashOutputForFiltering(content.text, event.details?.fullOutputPath);
-		const stripped = stripStructuredTestNoise(original);
-		const filter = selectPipeFilter(command, stripped);
+		const bunCompacted = compactBunTestOutput(command, original);
+		const stripped = bunCompacted ?? stripStructuredTestNoise(original);
+		const filter = bunCompacted ? undefined : selectPipeFilter(command, stripped);
 		const piped = filter ? await runRtkPipe(stripped, filter, ctx.signal).catch(() => undefined) : undefined;
-		const nextText = filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
+		const nextText = bunCompacted ?? filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
 
 		if (nextText.trim() === content.text.trim()) return;
 
