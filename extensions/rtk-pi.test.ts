@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
 	compactBunTestOutput,
+	compactNixEvalOutput,
 	filteredOutput,
 	isProbablySuccessfulTestOutput,
 	outputFilterMode,
 	selectPipeFilter,
 	shouldFilterBashOutput,
+	shouldReplaceFilteredOutput,
 	stripStructuredTestNoise,
 } from "./rtk-pi.ts";
 
@@ -119,6 +121,35 @@ describe("Bun test output compaction", () => {
 	});
 });
 
+describe("Nix eval output compaction", () => {
+	it("summarizes repeated warnings while preserving evaluated values", () => {
+		const output = [
+			"bootstrap openssh ports: warning: Git tree '/repo' is dirty",
+			...Array.from({ length: 20 }, () => "warning: setting 'narinfo-cache-negative-ttl' is deprecated"),
+			"[22]",
+			"",
+			"bootstrap PermitRootLogin: yes",
+			"bootstrap firewall allowed ports: warning: Git tree '/repo' is dirty",
+			"[22]",
+		].join("\n");
+
+		const compacted = compactNixEvalOutput("nix eval --json path:.#nixosConfigurations.tay-bootstrap.config.services.openssh.ports", output);
+
+		assert.ok(compacted);
+		assert.match(compacted, /compacted nix eval output; omitted 22 warning lines/);
+		assert.match(compacted, /warning samples:/);
+		assert.match(compacted, /bootstrap openssh ports:/);
+		assert.match(compacted, /bootstrap PermitRootLogin: yes/);
+		assert.match(compacted, /\[22\]/);
+		assert.doesNotMatch(compacted, /^warning:/m);
+		assert.ok(compacted.length < output.length);
+	});
+
+	it("ignores non-nix-eval output", () => {
+		assert.equal(compactNixEvalOutput("nix build .#thing", "warning: keep me"), undefined);
+	});
+});
+
 describe("RTK pipe filter selection", () => {
 	it("detects command-specific filters", () => {
 		assert.equal(selectPipeFilter("corepack pnpm exec vitest run", ""), "vitest");
@@ -166,6 +197,14 @@ describe("output filtering guard", () => {
 });
 
 describe("filtered output selection", () => {
+	it("does not replace Pi's truncated output with a larger full log", () => {
+		const currentOutput = "last 50KB plus full-output note";
+		const originalOutput = `${currentOutput}\n${"warning: repeated\n".repeat(1000)}`;
+
+		assert.equal(shouldReplaceFilteredOutput(currentOutput, originalOutput, originalOutput), false);
+		assert.equal(shouldReplaceFilteredOutput(currentOutput, originalOutput, "small compacted result"), true);
+	});
+
 	it("uses shorter non-empty RTK output", () => {
 		assert.equal(filteredOutput("long original", "long stripped", "short", "vitest"), "[rtk] compacted bash output with rtk pipe --filter vitest\nshort");
 	});

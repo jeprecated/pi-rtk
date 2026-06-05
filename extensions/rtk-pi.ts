@@ -7,6 +7,7 @@ const REWRITE_EXIT_CODES = new Set([0, 3]);
 const DEFAULT_OUTPUT_FILTER_MIN_CHARS = 12_000;
 const MAX_FILTER_INPUT_CHARS = 1_000_000;
 const MAX_FILTER_OUTPUT_CHARS = 200_000;
+const WARNING_SAMPLE_COUNT = 3;
 
 type RtkStatus = {
 	available: boolean;
@@ -197,6 +198,61 @@ export function compactBunTestOutput(command: string, output: string): string | 
 	return compacted.length < output.length ? compacted : undefined;
 }
 
+function stripAnsi(line: string): string {
+	return line.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function isNixEvalCommand(command: string): boolean {
+	return /\bnix\s+eval\b/.test(command);
+}
+
+function nixWarningStartIndex(line: string): number {
+	const directIndex = line.search(/(?:trace:\s+)?warning:/);
+	if (directIndex !== -1) return directIndex;
+
+	const clean = stripAnsi(line);
+	const warningIndex = clean.indexOf("warning:");
+	const traceWarningIndex = clean.indexOf("trace: warning:");
+	if (traceWarningIndex !== -1) return traceWarningIndex;
+	return warningIndex;
+}
+
+export function compactNixEvalOutput(command: string, output: string): string | undefined {
+	if (!isNixEvalCommand(command)) return undefined;
+
+	const lines = output.split("\n");
+	const kept: string[] = [];
+	const samples: string[] = [];
+	let omitted = 0;
+
+	for (const line of lines) {
+		const warningIndex = nixWarningStartIndex(line);
+		if (warningIndex === -1) {
+			kept.push(line);
+			continue;
+		}
+
+		const prefix = line.slice(0, warningIndex).trimEnd();
+		if (prefix) kept.push(prefix);
+
+		omitted += 1;
+		if (samples.length < WARNING_SAMPLE_COUNT) {
+			const sample = stripAnsi(line.slice(warningIndex)).trim();
+			if (sample) samples.push(sample);
+		}
+	}
+
+	if (omitted === 0) return undefined;
+
+	const summary = [`[rtk] compacted nix eval output; omitted ${omitted} warning line${omitted === 1 ? "" : "s"}`];
+	if (samples.length > 0) {
+		summary.push("[rtk] warning samples:", ...samples.map((sample) => `[rtk] - ${sample}`));
+	}
+
+	const compacted = [...summary, ...kept].join("\n").trimEnd();
+	return compacted.length < output.length ? compacted : undefined;
+}
+
 export function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
 	if (rtkExtensionDisabled() || outputFilteringDisabled()) return false;
 	if (command.startsWith("rtk ")) return false;
@@ -260,6 +316,12 @@ export function filteredOutput(original: string, stripped: string, piped?: strin
 	return stripped;
 }
 
+export function shouldReplaceFilteredOutput(currentOutput: string, originalOutput: string, nextOutput: string): boolean {
+	if (nextOutput.trim() === currentOutput.trim()) return false;
+	if (originalOutput !== currentOutput && nextOutput.length >= currentOutput.length) return false;
+	return true;
+}
+
 export default function rtkPiExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		await updateStatus(pi, ctx);
@@ -285,12 +347,13 @@ export default function rtkPiExtension(pi: ExtensionAPI) {
 
 		const original = await bashOutputForFiltering(content.text, event.details?.fullOutputPath);
 		const bunCompacted = compactBunTestOutput(command, original);
-		const stripped = bunCompacted ?? stripStructuredTestNoise(original);
-		const filter = bunCompacted ? undefined : selectPipeFilter(command, stripped);
+		const nixCompacted = bunCompacted ? undefined : compactNixEvalOutput(command, original);
+		const stripped = bunCompacted ?? nixCompacted ?? stripStructuredTestNoise(original);
+		const filter = bunCompacted || nixCompacted ? undefined : selectPipeFilter(command, stripped);
 		const piped = filter ? await runRtkPipe(stripped, filter, ctx.signal).catch(() => undefined) : undefined;
-		const nextText = bunCompacted ?? filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
+		const nextText = bunCompacted ?? nixCompacted ?? filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
 
-		if (nextText.trim() === content.text.trim()) return;
+		if (!shouldReplaceFilteredOutput(content.text, original, nextText)) return;
 
 		return {
 			content: [{ type: "text" as const, text: nextText }],
