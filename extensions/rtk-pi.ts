@@ -116,7 +116,7 @@ export function selectPipeFilter(command: string, output: string): string | unde
 	if (/\b(ruff\s+check)\b/.test(command)) return "ruff-check";
 	if (/\b(prettier)\b/.test(command)) return "prettier";
 	if (/\b(mypy)\b/.test(command)) return "mypy";
-	if (/\b(pytest)\b/.test(command)) return "pytest";
+	if (isPytestOutput(command, output)) return "pytest";
 	if (/\b(cargo\s+test)\b/.test(command)) return "cargo-test";
 	if (/\b(go\s+test)\b/.test(command)) return "go-test";
 
@@ -253,6 +253,68 @@ export function compactNixEvalOutput(command: string, output: string): string | 
 	return compacted.length < output.length ? compacted : undefined;
 }
 
+function isPytestOutput(command: string, output: string): boolean {
+	return /\bpytest\b/.test(command) || /pytest-\d/.test(output) || /^=+\s+test session starts\s+=+$/m.test(output);
+}
+
+function pytestSummaryText(line: string): string | undefined {
+	const match = stripAnsi(line).trim().match(/^=+\s+(.+?)\s+=+$/);
+	if (!match) return undefined;
+
+	const text = match[1].trim();
+	if (/^(?:test session starts|warnings summary|short test summary info)$/i.test(text)) return undefined;
+	if (!/\b(?:passed|failed|skipped|warnings?|errors?|xfailed|xpassed|deselected|rerun|no tests ran)\b/.test(text)) return undefined;
+
+	return text;
+}
+
+function isPytestItemProgressLine(line: string): boolean {
+	return /^[^\s].*\.py::.*\s(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS|XFAILED|XPASSED|RERUN)\b/.test(stripAnsi(line));
+}
+
+function isCommonShellBoilerplateLine(line: string): boolean {
+	const clean = stripAnsi(line).trim();
+	return (
+		clean === "" ||
+		clean.startsWith("• ") ||
+		clean.startsWith("✓ ") ||
+		clean.startsWith("evaluating file ") ||
+		clean.startsWith("warning: ignoring the client-specified setting ") ||
+		clean === "💡 The dotenv file '.env' was not found." ||
+		clean.endsWith("devenv active. Run 'sd' for monorepo commands.")
+	);
+}
+
+export function compactPytestOutput(command: string, output: string): string | undefined {
+	if (!isPytestOutput(command, output)) return undefined;
+
+	const lines = output.split("\n");
+	const finalSummary = [...lines].reverse().map(pytestSummaryText).find((text): text is string => Boolean(text));
+	if (!finalSummary) return undefined;
+	if (/\b\d+\s+(?:failed|errors?)\b/.test(finalSummary)) return undefined;
+
+	const pytestStartIndex = lines.findIndex((line) => /^=+\s+test session starts\s+=+$/.test(stripAnsi(line).trim()));
+	const firstPytestLine = pytestStartIndex === -1 ? 0 : pytestStartIndex;
+	const preamble = lines.slice(0, firstPytestLine).filter((line) => !isCommonShellBoilerplateLine(line));
+	const detailLines = lines.slice(firstPytestLine).filter((line) => {
+		const clean = stripAnsi(line).trim();
+		if (!clean) return false;
+		return pytestSummaryText(line) !== finalSummary;
+	});
+	const itemLines = detailLines.filter(isPytestItemProgressLine).length;
+
+	const itemLineSummary = itemLines > 0 ? ` (${itemLines} item progress line${itemLines === 1 ? "" : "s"})` : "";
+	const compacted = [
+		`[rtk] compacted pytest output; omitted ${detailLines.length} pytest detail line${detailLines.length === 1 ? "" : "s"}${itemLineSummary}`,
+		...preamble,
+		`Pytest: ${finalSummary}`,
+	]
+		.join("\n")
+		.trimEnd();
+
+	return compacted.length < output.length ? compacted : undefined;
+}
+
 export function shouldFilterBashOutput(command: string, output: string, isError: boolean): boolean {
 	if (rtkExtensionDisabled() || outputFilteringDisabled()) return false;
 	if (command.startsWith("rtk ")) return false;
@@ -348,10 +410,11 @@ export default function rtkPiExtension(pi: ExtensionAPI) {
 		const original = await bashOutputForFiltering(content.text, event.details?.fullOutputPath);
 		const bunCompacted = compactBunTestOutput(command, original);
 		const nixCompacted = bunCompacted ? undefined : compactNixEvalOutput(command, original);
-		const stripped = bunCompacted ?? nixCompacted ?? stripStructuredTestNoise(original);
-		const filter = bunCompacted || nixCompacted ? undefined : selectPipeFilter(command, stripped);
+		const pytestCompacted = bunCompacted || nixCompacted ? undefined : compactPytestOutput(command, original);
+		const stripped = bunCompacted ?? nixCompacted ?? pytestCompacted ?? stripStructuredTestNoise(original);
+		const filter = bunCompacted || nixCompacted || pytestCompacted ? undefined : selectPipeFilter(command, stripped);
 		const piped = filter ? await runRtkPipe(stripped, filter, ctx.signal).catch(() => undefined) : undefined;
-		const nextText = bunCompacted ?? nixCompacted ?? filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
+		const nextText = bunCompacted ?? nixCompacted ?? pytestCompacted ?? filteredOutput(original, stripped, piped?.code === 0 ? piped.stdout : undefined, filter);
 
 		if (!shouldReplaceFilteredOutput(content.text, original, nextText)) return;
 

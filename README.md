@@ -76,7 +76,7 @@ PI_RTK_OUTPUT_FILTER=off pi
 
 Large `bash` results are compacted before they reach the model context. Failed commands are normally preserved, except for failure-aware compactors such as Bun test output.
 
-By default the extension filters outputs of at least 12,000 characters. It first applies built-in compactors for failure-aware Bun test output and noisy `nix eval` warnings, strips common structured request logs from successful test output, then uses `rtk pipe --filter <filter>` when it can infer a filter such as `vitest`, `tsc`, `pytest`, `cargo-test`, or `go-test`.
+By default the extension filters outputs of at least 12,000 characters. It first applies built-in compactors for failure-aware Bun test output, noisy `nix eval` warnings, and verbose successful Pytest output, strips common structured request logs from successful test output, then uses `rtk pipe --filter <filter>` when it can infer a filter such as `vitest`, `tsc`, `pytest`, `cargo-test`, or `go-test`.
 
 For truncated Pi results with a saved full-output log, the extension may read the full log to produce a better compacted result, but it will not replace Pi's truncated result with a larger unfiltered log.
 

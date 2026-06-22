@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import {
 	compactBunTestOutput,
 	compactNixEvalOutput,
+	compactPytestOutput,
 	filteredOutput,
 	isProbablySuccessfulTestOutput,
 	outputFilterMode,
@@ -150,11 +151,89 @@ describe("Nix eval output compaction", () => {
 	});
 });
 
+describe("Pytest output compaction", () => {
+	it("shortens verbose wrapped pytest output from the LinkedIn provider check", () => {
+		const output = [
+			"• Validating lock",
+			"✓ Validating lock in 11.1ms",
+			"mono-sd devenv active. Run 'sd' for monorepo commands.",
+			"All checks passed!",
+			"All checks passed!",
+			"============================= test session starts ==============================",
+			"platform linux -- Python 3.13.12, pytest-9.0.3, pluggy-1.6.0 -- /repo/.venv/bin/python",
+			"cachedir: .pytest_cache",
+			"rootdir: /repo/projects/linkedin-mcp-provider",
+			"configfile: pytest.ini",
+			"plugins: xdist-3.8.0, anyio-4.13.0, cov-7.1.0, asyncio-1.4.0",
+			"asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function",
+			"collecting ... collected 560 items",
+			"",
+			"tests/test_action_signals_dom.py::TestIncomingActionRowFingerprint::test_incoming_row_detected_next_to_sidebar_cards SKIPPED [  0%]",
+			"tests/test_authentication.py::test_profile_exists_empty_dir PASSED [  2%]",
+			"tests/test_tools.py::TestToolTimeouts::test_all_tools_have_default_timeout PASSED [100%]",
+			"",
+			"=============================== warnings summary ===============================",
+			"tests/test_tools.py: 407 warnings",
+			"  /repo/.venv/lib/python3.13/site-packages/fastmcp/tools/base.py:254: FastMCPDeprecationWarning: The `exclude_args` parameter is deprecated as of FastMCP 2.14.",
+			"    return FunctionTool.from_function(",
+			"",
+			"-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+			"=========================== short test summary info ============================",
+			"SKIPPED [1] tests/test_action_signals_dom.py:182: chromium unavailable: BrowserType.launch: Executable doesn't exist at /home/jmo/.cache/ms-playwright/chromium_headless_shell-1223/chrome-headless-shell-linux64/chrome-headless-shell",
+			"╔════════════════════════════════════════════════════════════╗",
+			"║ Looks like Playwright was just installed or updated.       ║",
+			"║     patchright install                                     ║",
+			"╚════════════════════════════════════════════════════════════╝",
+			"================ 549 passed, 11 skipped, 428 warnings in 6.45s =================",
+		].join("\n");
+
+		const compacted = compactPytestOutput("devenv shell -- ./scripts/sd linkedin-provider check", output);
+
+		assert.equal(
+			compacted,
+			[
+				"[rtk] compacted pytest output; omitted 22 pytest detail lines (3 item progress lines)",
+				"All checks passed!",
+				"All checks passed!",
+				"Pytest: 549 passed, 11 skipped, 428 warnings in 6.45s",
+			].join("\n"),
+		);
+		assert.ok(compacted.length < output.length);
+		assert.doesNotMatch(compacted, /patchright install/);
+		assert.doesNotMatch(compacted, /\.py::/);
+	});
+
+	it("does not drop pytest failure details", () => {
+		const output = [
+			"============================= test session starts ==============================",
+			"platform linux -- Python 3.13.12, pytest-9.0.3, pluggy-1.6.0 -- /repo/.venv/bin/python",
+			"tests/test_example.py::test_bad FAILED [100%]",
+			"=================================== FAILURES ===================================",
+			"AssertionError: expected useful failure detail",
+			"=========================== 1 failed, 1 passed in 0.01s ========================",
+		].join("\n");
+
+		assert.equal(compactPytestOutput("pytest", output), undefined);
+	});
+});
+
 describe("RTK pipe filter selection", () => {
 	it("detects command-specific filters", () => {
 		assert.equal(selectPipeFilter("corepack pnpm exec vitest run", ""), "vitest");
 		assert.equal(selectPipeFilter("npm run typecheck", ""), "tsc");
 		assert.equal(selectPipeFilter("pytest", ""), "pytest");
+	});
+
+	it("detects wrapped pytest output from sd checks", () => {
+		const output = [
+			"============================= test session starts ==============================",
+			"platform linux -- Python 3.13.12, pytest-9.0.3, pluggy-1.6.0 -- /repo/.venv/bin/python",
+			"collecting ... collected 560 items",
+			"tests/test_authentication.py::test_profile_exists_empty_dir PASSED [  2%]",
+			"================ 549 passed, 11 skipped, 428 warnings in 6.45s =================",
+		].join("\n");
+
+		assert.equal(selectPipeFilter("devenv shell -- ./scripts/sd linkedin-provider check", output), "pytest");
 	});
 
 	it("detects Vitest output but avoids mixed Jest output", () => {
